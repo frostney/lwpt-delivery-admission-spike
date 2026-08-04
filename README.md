@@ -18,5 +18,5 @@ Additional spike-only labels:
 No workflow in this repository checks out pull-request code with a write-capable
 token.
 
-Lifecycle probe: initial head.
+Lifecycle probe: superseded second head.
 Temporary spike for measuring label-gated custom check admission
