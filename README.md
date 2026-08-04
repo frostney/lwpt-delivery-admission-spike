@@ -18,5 +18,5 @@ Additional spike-only labels:
 No workflow in this repository checks out pull-request code with a write-capable
 token.
 
-Lifecycle probe: requested failure head.
+Lifecycle probe: orphan-watchdog head.
 Temporary spike for measuring label-gated custom check admission
