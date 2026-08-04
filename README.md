@@ -18,5 +18,5 @@ Additional spike-only labels:
 No workflow in this repository checks out pull-request code with a write-capable
 token.
 
-Lifecycle probe: final recovered head.
+Lifecycle probe: app-bound required-check identity failure.
 Temporary spike for measuring label-gated custom check admission
