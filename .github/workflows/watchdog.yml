@@ -1,0 +1,51 @@
+name: Delivery admission watchdog spike
+
+on:
+  workflow_dispatch:
+    inputs:
+      maximum_age_minutes:
+        description: Fail pending admission checks older than this many minutes
+        required: true
+        default: '5'
+
+permissions:
+  checks: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail orphaned pending checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAXIMUM_AGE_MINUTES: ${{ inputs.maximum_age_minutes }}
+        run: |
+          set -euo pipefail
+          NOW="$(date -u +%s)"
+
+          gh api --paginate \
+            -H 'Accept: application/vnd.github+json' \
+            "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" \
+            --jq '.[].head.sha' |
+          while IFS= read -r HEAD_SHA; do
+            gh api \
+              -H 'Accept: application/vnd.github+json' \
+              "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs?per_page=100" \
+              --jq '.check_runs[] | select(.name == "delivery-admission" and .status != "completed") | [.id, .started_at] | @tsv'
+          done |
+          while IFS=$'\t' read -r CHECK_ID STARTED_AT; do
+            [ -n "$CHECK_ID" ] || continue
+            STARTED="$(date -u -d "$STARTED_AT" +%s)"
+            AGE_MINUTES="$(( (NOW - STARTED) / 60 ))"
+            if [ "$AGE_MINUTES" -ge "$MAXIMUM_AGE_MINUTES" ]; then
+              gh api --method PATCH \
+                -H 'Accept: application/vnd.github+json' \
+                "repos/$GITHUB_REPOSITORY/check-runs/$CHECK_ID" \
+                -f status='completed' \
+                -f conclusion='failure' \
+                -f 'output[title]=Admission controller timed out' \
+                -f "output[summary]=No terminal matrix result arrived within $MAXIMUM_AGE_MINUTES minutes." >/dev/null
+            fi
+          done

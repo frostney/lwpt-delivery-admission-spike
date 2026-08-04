@@ -1,0 +1,175 @@
+name: Delivery admission spike
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - labeled
+      - unlabeled
+      - ready_for_review
+
+permissions:
+  checks: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: admission-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
+
+jobs:
+  controller:
+    runs-on: ubuntu-latest
+    outputs:
+      admitted: ${{ steps.route.outputs.admitted }}
+      check-id: ${{ steps.route.outputs.check_id }}
+      delay-seconds: ${{ steps.route.outputs.delay_seconds }}
+      matrix-outcome: ${{ steps.route.outputs.matrix_outcome }}
+    steps:
+      - name: Create or advance the exact-head admission check
+        id: route
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          set -euo pipefail
+
+          CHECK_ID="$(gh api \
+            -H 'Accept: application/vnd.github+json' \
+            "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs?per_page=100" \
+            --jq '[.check_runs[] | select(.name == "delivery-admission")] | sort_by(.started_at) | last | .id // empty')"
+
+          if [ -z "$CHECK_ID" ]; then
+            CHECK_ID="$(gh api --method POST \
+              -H 'Accept: application/vnd.github+json' \
+              "repos/$GITHUB_REPOSITORY/check-runs" \
+              -f name='delivery-admission' \
+              -f head_sha="$HEAD_SHA" \
+              -f status='in_progress' \
+              -f external_id="delivery-admission:$PR_NUMBER:$HEAD_SHA" \
+              -f 'output[title]=Waiting for delivery admission' \
+              -f 'output[summary]=This exact PR head has not entered its CI matrix.' \
+              --jq '.id')"
+          fi
+
+          STATUS="$(gh api \
+            -H 'Accept: application/vnd.github+json' \
+            "repos/$GITHUB_REPOSITORY/check-runs/$CHECK_ID" \
+            --jq '.status')"
+          if [ "$STATUS" = 'completed' ]; then
+            echo "check_id=$CHECK_ID" >> "$GITHUB_OUTPUT"
+            echo 'admitted=false' >> "$GITHUB_OUTPUT"
+            echo 'delay_seconds=5' >> "$GITHUB_OUTPUT"
+            echo 'matrix_outcome=success' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          LABELS="$(jq -r '.pull_request.labels[].name' "$GITHUB_EVENT_PATH")"
+          has_label() {
+            grep -Fxq "$1" <<<"$LABELS"
+          }
+
+          ADMITTED=false
+          TITLE='Waiting for delivery admission'
+          SUMMARY='This exact PR head has not entered its CI matrix.'
+
+          if [ "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ]; then
+            TITLE='Fork head is not eligible'
+            SUMMARY='The write-token controller never dispatches code from a fork.'
+          elif has_label 'delivery:managed'; then
+            if has_label 'ci:ready'; then
+              ADMITTED=true
+              TITLE='Synthetic matrix running'
+              SUMMARY='Both routing labels are present on the exact current head.'
+            else
+              SUMMARY='delivery:managed is present; ci:ready is still required.'
+            fi
+          elif [ "$IS_DRAFT" = 'false' ]; then
+            ADMITTED=true
+            TITLE='Ordinary PR matrix running'
+            SUMMARY='A non-managed, non-draft PR is admitted automatically.'
+          else
+            SUMMARY='The draft is waiting for delivery:managed or a ready-for-review transition.'
+          fi
+
+          gh api --method PATCH \
+            -H 'Accept: application/vnd.github+json' \
+            "repos/$GITHUB_REPOSITORY/check-runs/$CHECK_ID" \
+            -f status='in_progress' \
+            -f "output[title]=$TITLE" \
+            -f "output[summary]=$SUMMARY" >/dev/null
+
+          DELAY_SECONDS=5
+          if has_label 'spike:slow'; then
+            DELAY_SECONDS=45
+          fi
+
+          MATRIX_OUTCOME=success
+          if has_label 'spike:matrix-fail'; then
+            MATRIX_OUTCOME=failure
+          fi
+
+          echo "check_id=$CHECK_ID" >> "$GITHUB_OUTPUT"
+          echo "admitted=$ADMITTED" >> "$GITHUB_OUTPUT"
+          echo "delay_seconds=$DELAY_SECONDS" >> "$GITHUB_OUTPUT"
+          echo "matrix_outcome=$MATRIX_OUTCOME" >> "$GITHUB_OUTPUT"
+
+  matrix:
+    needs: controller
+    if: needs.controller.outputs.admitted == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        lane:
+          - linux
+          - darwin
+          - windows
+    steps:
+      - name: Exercise synthetic ${{ matrix.lane }} lane
+        env:
+          DELAY_SECONDS: ${{ needs.controller.outputs.delay-seconds }}
+          MATRIX_OUTCOME: ${{ needs.controller.outputs.matrix-outcome }}
+          LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          sleep "$DELAY_SECONDS"
+          if [ "$MATRIX_OUTCOME" = 'failure' ] && [ "$LANE" = 'windows' ]; then
+            echo 'Synthetic Windows failure requested.'
+            exit 1
+          fi
+
+  finalize:
+    needs:
+      - controller
+      - matrix
+    if: always() && needs.controller.outputs.admitted == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Complete the exact-head admission check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_ID: ${{ needs.controller.outputs.check-id }}
+          MATRIX_RESULT: ${{ needs.matrix.result }}
+        run: |
+          set -euo pipefail
+
+          CONCLUSION=failure
+          TITLE='Synthetic matrix failed'
+          if [ "$MATRIX_RESULT" = 'success' ]; then
+            CONCLUSION=success
+            TITLE='Synthetic matrix passed'
+          fi
+
+          gh api --method PATCH \
+            -H 'Accept: application/vnd.github+json' \
+            "repos/$GITHUB_REPOSITORY/check-runs/$CHECK_ID" \
+            -f status='completed' \
+            -f conclusion="$CONCLUSION" \
+            -f "output[title]=$TITLE" \
+            -f "output[summary]=Matrix result: $MATRIX_RESULT" >/dev/null
